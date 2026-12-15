@@ -171,3 +171,157 @@ RETURN p.nama AS produkEkspor,
        ALL(x IN detailRantai WHERE x.legal = true) AS seluruhRantaiLegal,
        [x IN detailRantai WHERE x.legal = false | x.batch] AS simpulBermasalah
 ORDER BY seluruhRantaiLegal DESC, produkEkspor;
+
+
+// ==============================================================================
+// CQ5 (Inferensi, Pengecualian - Default & Exception melalui Hierarki IS_A*0..)
+// "Pemasok mana yang boleh memakai deklarasi mandiri dan mana yang tidak?"
+// ==============================================================================
+MATCH path = (p:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(cDef:Class)
+WHERE cDef.defaultDeklarasiMandiri IS NOT NULL
+WITH p, cDef, length(path) AS jarakKelas
+ORDER BY p.nama, jarakKelas ASC
+WITH p, collect(cDef.defaultDeklarasiMandiri)[0] AS defaultKelas
+WITH p, defaultKelas,
+     coalesce(p.pengecualianDeklarasi, false) AS adaPengecualianIndividu,
+     p.alasanPengecualian AS alasanIndividu,
+     EXISTS {
+       MATCH (p)<-[:DIPASOK_OLEH]-(b:Individual)<-[:DIOLAH_MENJADI*0..]-(:Individual)-[:BERJENIS_SPESIES]->(:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'SpesiesCITES'})
+     } AS pemasokCITES,
+     EXISTS {
+       MATCH (p)<-[:DIPASOK_OLEH]-(b:Individual)<-[:DIOLAH_MENJADI*0..]-(:Individual)-[:DIPANEN_DARI]->(:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'HutanNegara'})
+     } AS pemasokHutanNegara
+WITH p, defaultKelas,
+     (defaultKelas = true AND NOT adaPengecualianIndividu AND NOT pemasokCITES AND NOT pemasokHutanNegara) AS bolehDeklarasiMandiri,
+     CASE
+       WHEN defaultKelas = false THEN 'Bukan kategori pemasok/pedagang hutan hak (default kelas = false)'
+       WHEN adaPengecualianIndividu THEN alasanIndividu
+       WHEN pemasokCITES THEN 'Memasok batch yang memuat spesies CITES'
+       WHEN pemasokHutanNegara THEN 'Memasok kayu dari Hutan Negara'
+       ELSE 'Memenuhi syarat default tanpa pengecualian'
+     END AS keterangan
+RETURN p.nama AS pelakuUsaha,
+       defaultKelas,
+       bolehDeklarasiMandiri,
+       keterangan
+ORDER BY bolehDeklarasiMandiri DESC, pelakuUsaha;
+
+
+// ==============================================================================
+// CQ6 (Inferensi, Pengecualian - Propagasi Spesies CITES via Transitivity)
+// "Batch mana yang memuat spesies CITES sehingga deklarasi mandiri tidak berlaku?"
+// Karena :BERJENIS_SPESIES hanya disimpan di KayuBulat, ko_ramin_01 dan
+// produk_lantai_ramin_01 benar-benar diinferensi lewat [:DIOLAH_MENJADI*0..].
+// ==============================================================================
+MATCH (b:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'ObjekKayu'})
+MATCH (b)<-[:DIOLAH_MENJADI*0..]-(sumber:Individual)-[:BERJENIS_SPESIES]->(sp:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'SpesiesCITES'})
+RETURN DISTINCT b.nama AS batchKayu,
+       b.kodeHS AS kodeHS,
+       collect(DISTINCT sp.nama) AS spesiesCITES,
+       collect(DISTINCT sp.namaIlmiah) AS namaIlmiah,
+       'Deklarasi mandiri TIDAK BERLAKU (pengecualian CITES)' AS statusDeklarasi
+ORDER BY batchKayu;
+
+
+// ==============================================================================
+// CQ7 (Informasi Tidak Lengkap - Absence of Pattern via NOT EXISTS)
+// "Batch mana yang asal-usulnya tidak dapat dipastikan dari dokumen yang tersedia?"
+// ==============================================================================
+MATCH (b:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'ObjekKayu'})
+WITH b,
+     NOT EXISTS {
+       MATCH (b)<-[:DIOLAH_MENJADI*0..]-(:Individual)-[:DIPANEN_DARI]->(:Individual)
+     } AS tanpaAsalHutanSamaSekali,
+     EXISTS {
+       MATCH (b)<-[:DIOLAH_MENJADI*0..]-(kb:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'KayuBulat'})
+       WHERE NOT EXISTS { MATCH (kb)-[:DIPANEN_DARI]->(:Individual) }
+     } AS adaCabangHuluTanpaAsal,
+     NOT EXISTS {
+       MATCH (b)-[:DISERTAI_DOKUMEN]->(:Individual)
+     } AS tanpaDokumen
+WHERE tanpaAsalHutanSamaSekali OR adaCabangHuluTanpaAsal OR tanpaDokumen
+RETURN b.nama AS batchKayu,
+       [alasan IN [
+         CASE WHEN tanpaAsalHutanSamaSekali THEN 'Asal hutan tidak tercatat atau tidak dapat dilacak dari hulu' END,
+         CASE WHEN NOT tanpaAsalHutanSamaSekali AND adaCabangHuluTanpaAsal THEN 'Salah satu cabang bahan hulu tidak memiliki asal hutan tercatat' END,
+         CASE WHEN tanpaDokumen THEN 'Tidak disertai dokumen angkutan/ekspor' END
+       ] WHERE alasan IS NOT NULL] AS daftarAlasan
+ORDER BY batchKayu;
+
+
+// ==============================================================================
+// CQ8 (Informasi Tidak Lengkap - Evaluasi Syarat Penerbitan Dokumen Ekspor)
+// "Eksportir mana yang belum memenuhi syarat penerbitan dokumen ekspor?"
+// Diseragamkan penuh dengan CQ4 & CQ5 (lookup kelas terdekat + semua pengecualian).
+// ==============================================================================
+MATCH (e:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'EksportirProdukKayu'})
+OPTIONAL MATCH (e)-[:MEMILIKI_SERTIFIKAT]->(s:Individual)
+OPTIONAL MATCH (p:Individual)-[:DIPRODUKSI_OLEH]->(e)
+WITH e, s, p
+OPTIONAL MATCH (b:Individual)-[:DIOLAH_MENJADI*0..]->(p)
+WITH e, s, p, b
+CALL (b) {
+  OPTIONAL MATCH (b)-[:DIPASOK_OLEH|DIPRODUKSI_OLEH]->(pel:Individual)
+  OPTIONAL MATCH pathDef = (pel)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(cDef:Class)
+  WHERE cDef.defaultDeklarasiMandiri IS NOT NULL
+  WITH pel, cDef, length(pathDef) AS jarakKelas
+  ORDER BY pel.nama, jarakKelas ASC
+  WITH pel, coalesce(collect(cDef.defaultDeklarasiMandiri)[0], false) AS defaultKelas
+  WITH pel,
+       (
+         pel IS NOT NULL
+         AND defaultKelas = true
+         AND coalesce(pel.pengecualianDeklarasi, false) = false
+         AND NOT EXISTS {
+           MATCH (pel)<-[:DIPASOK_OLEH]-(:Individual)<-[:DIOLAH_MENJADI*0..]-(:Individual)-[:BERJENIS_SPESIES]->(:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'SpesiesCITES'})
+         }
+         AND NOT EXISTS {
+           MATCH (pel)<-[:DIPASOK_OLEH]-(:Individual)<-[:DIOLAH_MENJADI*0..]-(:Individual)-[:DIPANEN_DARI]->(:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'HutanNegara'})
+         }
+       ) AS bolehDKP
+  RETURN ANY(x IN collect(bolehDKP) WHERE x = true) AS pelakuBolehDKP
+}
+WITH e, s, p, b, pelakuBolehDKP,
+     CASE WHEN b IS NULL THEN false ELSE (
+       EXISTS {
+         MATCH (b)-[:DISERTAI_DOKUMEN]->(d:Individual)
+         WHERE d.masaBerlaku >= d.tanggalTerbit
+           AND (
+             NOT EXISTS { MATCH (d)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'DokumenEkspor'}) }
+             OR d.masaBerlaku >= '2026-12-15'
+           )
+       }
+       AND (
+         NOT EXISTS { MATCH (b)-[:DISERTAI_DOKUMEN]->(d:Individual) WHERE d.jenisDokumen = 'DKP' }
+         OR (
+           NOT EXISTS { MATCH (b)<-[:DIOLAH_MENJADI*0..]-(:Individual)-[:BERJENIS_SPESIES]->(:Individual)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'SpesiesCITES'}) }
+           AND pelakuBolehDKP
+         )
+       )
+       AND (
+         EXISTS { MATCH (b)-[:DIPASOK_OLEH|DIPRODUKSI_OLEH]->(pel:Individual)-[:MEMILIKI_SERTIFIKAT]->(sx:Individual) WHERE sx.masaBerlaku >= '2026-12-15' }
+         OR pelakuBolehDKP
+       )
+       AND (
+         (EXISTS { MATCH (b)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'KayuBulat'}) } AND EXISTS { MATCH (b)-[:DIPANEN_DARI]->(:Individual) })
+         OR (NOT EXISTS { MATCH (b)-[:INSTANCE_OF]->(:Class)-[:IS_A*0..]->(:Class {nama: 'KayuBulat'}) } AND EXISTS { MATCH (b)<-[:DIOLAH_MENJADI]-(:Individual) })
+       )
+     ) END AS simpulLegal
+WITH e, s, p,
+     CASE WHEN p IS NULL THEN false ELSE ALL(x IN collect(simpulLegal) WHERE x = true) END AS produkLegal
+WITH e,
+     collect(DISTINCT s) AS daftarSertifikat,
+     ANY(x IN collect(produkLegal) WHERE x = true) AS punyaProdukLegal
+WITH e,
+     size(daftarSertifikat) > 0 AS punyaSertifikat,
+     ANY(s IN daftarSertifikat WHERE s.masaBerlaku >= '2026-12-15') AS punyaSertifikatAktif,
+     punyaProdukLegal
+RETURN e.nama AS eksportir,
+       e.namaLengkap AS namaPerusahaan,
+       (punyaSertifikatAktif AND punyaProdukLegal) AS memenuhiSyaratEkspor,
+       [kurang IN [
+         CASE WHEN NOT punyaSertifikat THEN 'Tidak memiliki sertifikat S-Legalitas (informasi tidak tercatat)' END,
+         CASE WHEN punyaSertifikat AND NOT punyaSertifikatAktif THEN 'Sertifikat S-Legalitas sudah kedaluwarsa' END,
+         CASE WHEN NOT punyaProdukLegal THEN 'Belum memiliki produk ekspor dengan seluruh rantai pasok legal' END
+       ] WHERE kurang IS NOT NULL] AS daftarKekurangan
+ORDER BY memenuhiSyaratEkspor ASC, eksportir;
